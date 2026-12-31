@@ -60,7 +60,7 @@ flowchart LR
 
 ### 第 1 步：启动本地服务并获取配对 Token
 ```bash
-git clone https://github.com/helpingg13-afk/gemini-web-bridge.git
+git clone https://github.com/oputo13/gemini-web-bridge.git
 cd gemini-web-bridge
 
 # 首次运行会自动在后台拉起 bridge_server.py，生成 .bridge_token 并打印 Token
