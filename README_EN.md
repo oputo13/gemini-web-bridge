@@ -60,7 +60,7 @@ flowchart LR
 
 ### 1. Start the local bridge and get your pairing token
 ```bash
-git clone https://github.com/helpingg13-afk/gemini-web-bridge.git
+git clone https://github.com/oputo13/gemini-web-bridge.git
 cd gemini-web-bridge
 
 # Automatically starts bridge_server.py in the background, creates .bridge_token, and prints it
