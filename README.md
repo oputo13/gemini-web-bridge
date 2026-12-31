@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="./assets/banner.jpg" alt="Gemini Web Bridge Banner" width="100%" />
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
+</p>
+
 # Gemini Web Bridge
 
 > 极简单站点本地桥接工具（实验性 · 仅限个人本地自用）：通过本地回环 HTTP 服务 + Chrome MV3 扩展，将本地 Agent / CLI 的纯文本、代码初版与生图任务串行派发至本地桌面 Chrome 已登录的 Gemini 网页端，并将结果原子落盘。
@@ -9,6 +17,16 @@
 - **输出不可信**：网页端生成的内容（尤其是代码或指令）应视为不可信输出，主 Agent 仅应审核后再决定是否采纳执行。
 
 ---
+
+## 架构流程
+
+```mermaid
+flowchart LR
+    A["AI Agent / CLI<br/>(dispatch.py)"] -- "127.0.0.1 + X-Bridge-Token" --> B["本地 HTTP 桥接<br/>(bridge_server.py)"]
+    B -- "MV3 Service Worker<br/>chrome-extension:// + Token" --> C["后台专用标签页<br/>gemini.google.com (/app 或 /image)"]
+    C -- "Markdown + 原图" --> B
+    B -- "原子落盘" --> D["本地磁盘<br/>jobs/ & outputs/"]
+```
 
 ## 核心特性
 - **零第三方依赖**：服务端 `bridge_server.py` 与派单客户端 `dispatch.py` 均仅使用 Python 3.9+ 标准库；扩展为纯原生 Manifest V3 JS。
@@ -42,7 +60,7 @@
 
 ### 第 1 步：启动本地服务并获取配对 Token
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/helpingg13-afk/gemini-web-bridge.git
 cd gemini-web-bridge
 
 # 首次运行会自动在后台拉起 bridge_server.py，生成 .bridge_token 并打印 Token
