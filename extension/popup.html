@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Gemini Web Bridge</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 13px;
+      color: #1f2937;
+      background: #ffffff;
+    }
+    h1 {
+      font-size: 15px;
+      margin: 0 0 10px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #fff;
+      background: #6b7280;
+    }
+    .pill.online { background: #16a34a; }
+    .pill.running { background: #2563eb; }
+    .pill.need_token { background: #d97706; }
+    .row {
+      margin: 6px 0;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .label { color: #6b7280; }
+    .value { font-weight: 500; text-align: right; word-break: break-all; }
+    .token-box {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid #e5e7eb;
+    }
+    .token-row {
+      display: flex;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    input[type="password"] {
+      flex: 1;
+      padding: 6px 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .actions {
+      margin-top: 10px;
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      padding: 7px 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      background: #f9fafb;
+      color: #111827;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .actions button { flex: 1; }
+    button:hover { background: #f3f4f6; }
+    .hint {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #6b7280;
+    }
+    pre {
+      margin: 10px 0 0 0;
+      padding: 8px;
+      background: #f3f4f6;
+      border-radius: 6px;
+      font-size: 11px;
+      max-height: 150px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Gemini Web Bridge <small id="ver"></small></span>
+    <span id="badge" class="pill">离线</span>
+  </h1>
+  <div class="row"><span class="label">桥接地址</span><span id="url" class="value">-</span></div>
+  <div class="row"><span class="label">Token 配对</span><span id="tokenState" class="value">未配对</span></div>
+  <div class="row"><span class="label">Gemini 标签页</span><span id="tabs" class="value">0</span></div>
+  <div class="row"><span class="label">当前状态</span><span id="status" class="value">idle</span></div>
+  <div class="row"><span class="label">最近轮询</span><span id="poll" class="value">-</span></div>
+  <div class="row"><span class="label">最近任务</span><span id="lastJob" class="value">无</span></div>
+
+  <div class="token-box">
+    <div class="label">本地配对 Token（运行 <code>dispatch.py --show-token</code> 获取）</div>
+    <div class="token-row">
+      <input id="tokenInput" type="password" placeholder="粘贴本地 .bridge_token">
+      <button id="btnSaveToken" type="button">保存配对</button>
+    </div>
+    <div id="tokenHint" class="hint"></div>
+  </div>
+
+  <div class="actions">
+    <button id="btnPoll" type="button">立即拉取</button>
+    <button id="btnDiag" type="button">诊断页面 DOM</button>
+  </div>
+  <pre id="diagBox"></pre>
+
+  <script src="popup.js"></script>
+</body>
+</html>

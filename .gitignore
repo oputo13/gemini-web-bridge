@@ -1,0 +1,17 @@
+# Runtime data & logs (never commit personal prompts, outputs, or tokens)
+jobs/
+outputs/
+bridge.log
+bridge.log.*
+.bridge_token
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.tmp.*
+
+# OS
+.DS_Store
+Thumbs.db
