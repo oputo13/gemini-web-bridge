@@ -33,8 +33,9 @@ flowchart LR
 - **Dual Modes**:
   - `chat` mode (default): opens `https://gemini.google.com/app` for long-form writing, deep research, initial code drafts, and self-contained subtasks — converts DOM directly into clean Markdown without touching your system clipboard.
   - `image` mode (`--image`): navigates directly to `https://gemini.google.com/image`, filters out static template images, and losslessly downloads newly generated images to disk.
-- **Non-Intrusive Background Tab**: Maintains a dedicated background bridge tab so it never hijacks your active Gemini chat, mouse, keyboard, or clipboard.
-- **Hardened Local Security Model (`v1.2.0`)**:
+- **Safe Dual-Slot Concurrency (`v1.3.0`)**: Supports `--max-concurrency` (default `2`, hard cap `2`) and `--dispatch-interval` (default `3.0s` stagger). Chat/code tasks run in parallel across side-by-side `930x760` desktop popup windows (preventing macOS window occlusion throttling and mobile DOM fallback), while `--image` tasks remain strictly serialized. Includes active `output_path` conflict rejection, per-slot `storage.session` keys with `runId` ownership guards, Service Worker `bgSleep` timer anti-throttling, and structured timeout diagnostics.
+- **Non-Intrusive Dedicated Windows**: Maintains isolated bridge popup windows without hijacking your active Gemini chats or touching the system clipboard.
+- **Hardened Local Security Model (`v1.3.0`)**:
   - Loopback-only binding (`127.0.0.1` / `localhost`) with strict `Host` header validation against DNS rebinding.
   - Auto-generated `0600` random local token (`.bridge_token`); all endpoints enforce `X-Bridge-Token` authentication.
   - Strict Origin isolation (`/jobs*` allows local CLI without `Origin` only; `/ext/*` allows `chrome-extension://` only) + `Connection: close` on all rejected requests to prevent HTTP/1.1 request smuggling.

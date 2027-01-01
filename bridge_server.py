@@ -142,15 +142,24 @@ def atomic_write_json(path: Path, data: Any) -> None:
 class JobStore:
     """线程安全的任务队列与状态存储（同时实时落盘到 jobs/<job_id>/）。"""
 
-    def __init__(self, jobs_dir: Path, allowed_roots: List[Path]) -> None:
+    def __init__(
+        self,
+        jobs_dir: Path,
+        allowed_roots: List[Path],
+        max_concurrency: int = 2,
+        dispatch_interval_sec: float = 3.0,
+    ) -> None:
         self.jobs_dir = jobs_dir.resolve()
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.allowed_roots = [r.resolve() for r in allowed_roots]
+        self.max_concurrency = max(1, min(2, int(max_concurrency)))
+        self.dispatch_interval_sec = max(0.0, float(dispatch_interval_sec))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._queue: List[str] = []
         self._last_heartbeat: float = 0.0
+        self._last_dispatch_ts: float = 0.0
         self._ext_info: Dict[str, Any] = {}
         self._load_recent_jobs()
 
@@ -200,6 +209,12 @@ class JobStore:
         with self._cond:
             if len(self._queue) >= MAX_QUEUE_SIZE:
                 raise OverflowError(f"queue_full (max={MAX_QUEUE_SIZE})")
+            # 并发安全：禁止多个活跃任务写入同一外部 output_path，避免后完成者静默覆盖前者
+            if output_path:
+                out_str = str(safe_output)
+                for j in self._jobs.values():
+                    if j.get("status") in ("queued", "running") and j.get("output_path") == out_str:
+                        raise ValueError(f"output_path_conflict_with_active_job: {j['job_id']} ({out_str})")
 
             job_dir.mkdir(parents=True, exist_ok=True)
             prompt_file = job_dir / "prompt.md"
@@ -240,10 +255,15 @@ class JobStore:
     def heartbeat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             self._last_heartbeat = now_ts()
+            active_ids = payload.get("active_job_ids")
+            if not isinstance(active_ids, list):
+                single = str(payload.get("active_job_id") or "").strip()
+                active_ids = [single] if single else []
             self._ext_info = {
                 "version": payload.get("version", ""),
                 "gemini_tabs": payload.get("gemini_tabs", 0),
-                "active_job_id": payload.get("active_job_id", ""),
+                "active_job_id": active_ids[0] if active_ids else "",
+                "active_job_ids": active_ids,
                 "last_seen": now_iso(),
             }
             return self.health_locked()
@@ -258,6 +278,7 @@ class JobStore:
             "extension_online": online,
             "extension_last_seen_sec": round(age, 1) if age is not None else None,
             "extension": self._ext_info,
+            "max_concurrency": self.max_concurrency,
             "queued_count": len(self._queue),
             "running_jobs": running,
             "allowed_output_roots": [str(r) for r in self.allowed_roots],
@@ -273,26 +294,53 @@ class JobStore:
             self._last_heartbeat = now_ts()
             while True:
                 self._expire_stale_running_locked()
-                has_running = any(j["status"] == "running" for j in self._jobs.values())
-                if not has_running and self._queue:
-                    job_id = self._queue.pop(0)
-                    meta = self._jobs.get(job_id)
-                    if meta and meta["status"] == "queued":
-                        meta["status"] = "running"
-                        meta["started_at"] = now_iso()
-                        meta["started_ts"] = now_ts()
-                        meta["updated_at"] = now_iso()
-                        self._save_meta(meta)
-                        prompt_text = Path(meta["prompt_file"]).read_text(encoding="utf-8")
-                        return {
-                            "job_id": job_id,
-                            "prompt": prompt_text,
-                            "mode": meta.get("mode", "chat"),
-                            "model": meta["model"],
-                            "strict_model": meta["strict_model"],
-                            "new_chat": meta["new_chat"],
-                            "timeout_sec": meta["timeout_sec"],
-                        }
+                running_jobs = [j for j in self._jobs.values() if j["status"] == "running"]
+                running_count = len(running_jobs)
+                has_running_image = any(j.get("mode") == "image" for j in running_jobs)
+                since_last_dispatch = now_ts() - self._last_dispatch_ts
+
+                if running_count < self.max_concurrency and self._queue:
+                    # 同账号错峰保护：连续领单至少间隔 dispatch_interval_sec，避免双槽同毫秒触发发送
+                    if self._last_dispatch_ts > 0 and since_last_dispatch < self.dispatch_interval_sec:
+                        remaining = min(deadline - now_ts(), self.dispatch_interval_sec - since_last_dispatch)
+                        if remaining <= 0:
+                            return None
+                        self._cond.wait(timeout=remaining)
+                        continue
+
+                    # 挑选队列中第一个满足约束的任务（生图任务强制串行）
+                    picked_idx = None
+                    for idx, qid in enumerate(self._queue):
+                        qmeta = self._jobs.get(qid)
+                        if not qmeta or qmeta["status"] != "queued":
+                            picked_idx = idx
+                            break
+                        if qmeta.get("mode") == "image" and has_running_image:
+                            continue
+                        picked_idx = idx
+                        break
+
+                    if picked_idx is not None:
+                        job_id = self._queue.pop(picked_idx)
+                        meta = self._jobs.get(job_id)
+                        if meta and meta["status"] == "queued":
+                            meta["status"] = "running"
+                            meta["started_at"] = now_iso()
+                            meta["started_ts"] = now_ts()
+                            meta["updated_at"] = now_iso()
+                            self._last_dispatch_ts = now_ts()
+                            self._save_meta(meta)
+                            prompt_text = Path(meta["prompt_file"]).read_text(encoding="utf-8")
+                            return {
+                                "job_id": job_id,
+                                "prompt": prompt_text,
+                                "mode": meta.get("mode", "chat"),
+                                "model": meta["model"],
+                                "strict_model": meta["strict_model"],
+                                "new_chat": meta["new_chat"],
+                                "timeout_sec": meta["timeout_sec"],
+                            }
+                        continue
 
                 remaining = deadline - now_ts()
                 if remaining <= 0:
@@ -467,17 +515,19 @@ def make_handler(
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            if "/ext/poll" in (self.path or "") or "/ext/heartbeat" in (self.path or ""):
+            msg = fmt % args
+            if ("/ext/poll" in (self.path or "") or "/ext/heartbeat" in (self.path or "")) and " 200 " in msg:
                 return
             ts = datetime.now().strftime("%H:%M:%S")
-            sys.stderr.write(f"[{ts}] {self.command} {self.path} -> {fmt % args}\n")
+            sys.stderr.write(f"[{ts}] {self.command} {self.path} -> {msg}\n")
 
         def _is_valid_extension_origin(self, origin: str) -> bool:
-            if not origin.startswith("chrome-extension://"):
+            if not origin or origin == "null" or not origin.startswith("chrome-extension://"):
                 return False
+            ext_id = origin[len("chrome-extension://"):]
             if allowed_extension_id:
-                return origin == f"chrome-extension://{allowed_extension_id}"
-            return True
+                return ext_id == allowed_extension_id
+            return len(ext_id) == 32 and all("a" <= c <= "p" for c in ext_id)
 
         def _check_host_allowed(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
@@ -486,6 +536,10 @@ def make_handler(
         def _check_origin_allowed(self, path: str) -> bool:
             origin = (self.headers.get("Origin") or "").strip()
             if path.startswith("/ext/"):
+                # 仅 GET /ext/poll 兼容 Chrome MV3 带 host_permissions 省略 Origin 头的行为；
+                # POST /ext/* 保持严格 chrome-extension:// Origin 校验，并拒绝 "null" 与任意网页 Origin
+                if path == "/ext/poll" and self.command == "GET" and origin == "":
+                    return True
                 return self._is_valid_extension_origin(origin)
             if path.startswith("/jobs"):
                 return origin == ""
@@ -654,6 +708,18 @@ def make_handler(
                 self._send_json(HTTPStatus.OK, info)
                 return
 
+            if path == "/ext/poll":
+                qs = parse_qs(parsed.query)
+                raw_wait = payload.get("wait") if "wait" in payload else (qs.get("wait") or ["0"])[0]
+                try:
+                    wait_sec = float(raw_wait)
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wait"})
+                    return
+                job = store.poll_next_job(wait_sec=wait_sec)
+                self._send_json(HTTPStatus.OK, {"job": job})
+                return
+
             if path.startswith("/ext/jobs/") and path.endswith("/result"):
                 parts = path.split("/")
                 if len(parts) < 5:
@@ -713,6 +779,18 @@ def main() -> None:
         default=os.environ.get("GEMINI_BRIDGE_EXTENSION_ID", ""),
         help="可选：绑定单一 Chrome 扩展 ID（增强校验）",
     )
+    parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=int(os.environ.get("GEMINI_BRIDGE_MAX_CONCURRENCY", "2")),
+        help="最大并发槽位数（默认 2，硬上限 2，防窄屏布局与账号风控）",
+    )
+    parser.add_argument(
+        "--dispatch-interval",
+        type=float,
+        default=float(os.environ.get("GEMINI_BRIDGE_DISPATCH_INTERVAL", "3.0")),
+        help="连续领单最小错峰间隔秒数（默认 3.0s）",
+    )
     args = parser.parse_args()
 
     if args.host.strip().lower() not in LOOPBACK_HOSTS:
@@ -723,13 +801,18 @@ def main() -> None:
     allowed_roots = build_allowed_roots(jobs_dir, args.allow_output_root)
     token = ensure_token(TOKEN_FILE)
 
-    store = JobStore(jobs_dir, allowed_roots)
+    store = JobStore(
+        jobs_dir,
+        allowed_roots,
+        max_concurrency=args.max_concurrency,
+        dispatch_interval_sec=args.dispatch_interval,
+    )
     handler = make_handler(store, token, args.port, allowed_extension_id=args.extension_id.strip())
     server = SafeThreadingHTTPServer((args.host, args.port), handler)
 
     sys.stderr.write(
-        f"[gemini-web-bridge v1.2.0] listening on http://{args.host}:{args.port} "
-        f"(jobs={jobs_dir}, token_file={TOKEN_FILE})\n"
+        f"[gemini-web-bridge v1.3.0] listening on http://{args.host}:{args.port} "
+        f"(concurrency={store.max_concurrency}, interval={store.dispatch_interval_sec}s, jobs={jobs_dir})\n"
     )
     sys.stderr.flush()
 

@@ -13,12 +13,33 @@
 
   function isVisible(el) {
     if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
-    }
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    let cur = el;
+    for (let depth = 0; depth < 7 && cur && cur.nodeType === 1; depth++, cur = cur.parentElement) {
+      if (cur.getAttribute('aria-hidden') === 'true') return false;
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function normalizeForEcho(s) {
+    return String(s || '').replace(/\s+/g, '');
+  }
+
+  function isSameAsPrompt(text, prompt) {
+    const nt = normalizeForEcho(text);
+    const np = normalizeForEcho(prompt);
+    if (!nt || !np || np.length < 5) return false;
+    if (nt === np) return true;
+    // 仅允许长 prompt(>=20字)被少量 UI 提示包裹的单向包含，严禁 np.includes(nt) 误杀短回复
+    if (np.length >= 20 && nt.includes(np) && nt.length <= np.length * 1.1) {
+      return true;
+    }
+    return false;
   }
 
   // 递归遍历文档与所有开放 Shadow DOM，收集匹配选择器的元素
@@ -42,9 +63,9 @@
     return out;
   }
 
-  function findFirstVisible(selectors) {
+  function findFirstVisible(selectors, root = document) {
     for (const sel of selectors) {
-      const nodes = queryAllDeep(sel);
+      const nodes = queryAllDeep(sel, root);
       for (const el of nodes) {
         if (isVisible(el)) return el;
       }
@@ -83,52 +104,91 @@
     return null;
   }
 
-  function isGenerating() {
-    const stopSelectors = [
-      'button.stop-button',
-      'button.stop',
-      'button.send-button.stop',
-      'button[aria-label*="停止"]',
-      'button[aria-label*="Stop"]',
-      'button[aria-label*="stop"]',
-      'button[aria-label*="取消"]',
-      'button[aria-label*="キャンセル"]',
-      'button[aria-label*="Cancel"]',
-      'mat-icon[data-mat-icon-name="stop"]',
-      'mat-icon[fonticon="stop"]',
-      'mat-icon[data-mat-icon-name="stop_circle"]',
-      'mat-progress-spinner',
-      '.stop-icon',
-    ];
-    if (findFirstVisible(stopSelectors)) return true;
+  // 后台标签页防节流延时：通过 MV3 Service Worker 侧计时器唤醒，绕开 Chrome Intensive Timer Throttling
+  function bgSleep(ms) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(fallbackTimer);
+        resolve();
+      };
+      const fallbackTimer = setTimeout(done, ms);
+      try {
+        chrome.runtime.sendMessage({ type: 'SLEEP', ms }, (res) => {
+          if (chrome.runtime.lastError) return;
+          if (res?.slept) done();
+        });
+      } catch {
+        // SW 异常时回退本地 setTimeout
+      }
+    });
+  }
 
-    // 检查输入框右侧发送/停止按钮内部是否显示 stop 图标或实心方块 rect
+  // 分级生成态判定：
+  // - strong：仅输入区明确的停止生成按钮（绝不误判页面其他控件，避免截断长思考）
+  // - weak：仅本轮回复容器内的 aria-busy 或 spinner（允许稳定超 12s 兜底放行）
+  function getGeneratingState(targetNode) {
     const inputBox = findInputBox();
-    const composer = inputBox ? inputBox.closest('input-container, .input-area-container, form, .text-input-field') || inputBox.parentElement?.parentElement : null;
+    const composer = inputBox
+      ? inputBox.closest('input-container, .input-area-container, form, .text-input-field') || inputBox.parentElement?.parentElement
+      : null;
+
     if (composer) {
+      const stopBtn = findFirstVisible([
+        'button.stop-button',
+        'button.send-button.stop',
+        'button[aria-label*="Stop generating"]',
+        'button[aria-label*="Stop response"]',
+        'button[aria-label*="停止生成"]',
+        'button[aria-label*="停止回答"]',
+        'button[aria-label*="回答を停止"]',
+        'button[aria-label*="生成を停止"]',
+      ], composer);
+      if (stopBtn) {
+        return { level: 'strong', reason: `composer:${stopBtn.tagName}.${stopBtn.className || ''}[${stopBtn.getAttribute('aria-label') || ''}]` };
+      }
+
       const btns = queryAllDeep('button', composer).filter(isVisible);
       for (const b of btns) {
         const label = (b.getAttribute('aria-label') || '').toLowerCase();
-        if (label.includes('stop') || label.includes('停止') || label.includes('cancel') || label.includes('キャンセル')) {
-          return true;
+        if (label.includes('stop') || label.includes('停止') || label.includes('中止')) {
+          return { level: 'strong', reason: `composer-btn-label:${label}` };
         }
-        const iconText = (b.querySelector('mat-icon')?.textContent || '').trim().toLowerCase();
-        if (iconText === 'stop' || iconText === 'stop_circle') return true;
-        // 截图实测：新版生成中按钮是实心小方块（含 <rect> 的 svg 或 .stop-icon）
+        const iconEl = b.querySelector('mat-icon');
+        const iconName = (
+          iconEl?.getAttribute('data-mat-icon-name') ||
+          iconEl?.getAttribute('fonticon') ||
+          iconEl?.textContent ||
+          ''
+        ).trim().toLowerCase();
+        if (iconName === 'stop' || iconName === 'stop_circle') {
+          return { level: 'strong', reason: `composer-icon:${iconName}` };
+        }
         const cls = (typeof b.className === 'string' ? b.className : '').toLowerCase();
-        if (cls.includes('stop') || (cls.includes('send') && b.querySelector('svg rect'))) {
-          return true;
+        if (cls.includes('stop-button') || cls.includes('stop-icon') || (cls.includes('stop') && cls.includes('send'))) {
+          return { level: 'strong', reason: `composer-cls:${cls}` };
         }
       }
     }
 
-    const busyNodes = queryAllDeep(
-      'model-response [aria-busy="true"], .response-container [aria-busy="true"], response-container [aria-busy="true"], [aria-busy="true"]'
-    );
-    for (const node of busyNodes) {
-      if (isVisible(node) && !node.closest('rich-textarea')) return true;
+    // 仅在当前本轮回复容器内检查弱忙碌信号，严禁全局扫页面
+    const scope = targetNode
+      ? (targetNode.closest('model-response, response-container, .response-container') || targetNode)
+      : null;
+    if (scope) {
+      const busyEl = findFirstVisible(['[aria-busy="true"]', 'mat-progress-spinner'], scope);
+      if (busyEl) {
+        return { level: 'weak', reason: `response:${busyEl.tagName}.${busyEl.className || ''}` };
+      }
     }
-    return false;
+
+    return { level: '', reason: '' };
+  }
+
+  function isGenerating(targetNode) {
+    return Boolean(getGeneratingState(targetNode).level);
   }
 
   function getResponseNodes() {
@@ -157,16 +217,23 @@
       if (list.length > 0) return list;
     }
 
-    // 通用结构兜底：在主对话区按「回复底部操作栏（点赞/复制按钮）」反推回复主体
+    // 通用结构兜底：优先按「回复底部点赞/踩按钮」反推（用户提问气泡绝不会有此按钮）
     const main = document.querySelector('main') || document.body;
-    const feedbackIcons = queryAllDeep(
-      'button[aria-label*="高評価"], button[aria-label*="良い回答"], button[aria-label*="Good response"], button[aria-label*="好"], button[aria-label*="コピー"], button[aria-label*="Copy"], button[aria-label*="复制"]',
+    const likeIcons = queryAllDeep(
+      'button[aria-label*="高評価"], button[aria-label*="低評価"], button[aria-label*="良い回答"], button[aria-label*="Good response"], button[aria-label*="Bad response"], button[aria-label*="Thumbs up"], button[aria-label*="好"], button[aria-label*="赞"]',
       main
     ).filter(isVisible);
+    const copyIcons = likeIcons.length > 0
+      ? []
+      : queryAllDeep(
+          'button[aria-label*="コピー"], button[aria-label*="Copy"], button[aria-label*="复制"]',
+          main
+        ).filter((btn) => isVisible(btn) && !btn.closest('pre, code, .code-block-decoration'));
+    const anchorIcons = likeIcons.length > 0 ? likeIcons : copyIcons;
 
     const containers = [];
     const seen = new Set();
-    for (const btn of feedbackIcons) {
+    for (const btn of anchorIcons) {
       let cur = btn.parentElement;
       for (let depth = 0; depth < 8 && cur && cur !== main; depth++) {
         if (cur.closest('user-query, .user-query, [data-message-author-role="user"]')) break;
@@ -614,68 +681,111 @@
         };
       }
 
-      // 持续等待生成完成：无停止按钮 + 非 busy +（有有效文本或新生成图片）+ 连续稳定 4 次（约 3.2 秒）
+      // 持续等待生成完成：使用 SW 侧计时器防后台节流，按真实稳定时长判稳 + 弱忙碌兜底
       let lastSig = '';
       let lastText = '';
       let lastImgUrls = [];
-      let stableRounds = 0;
+      let stableSince = Date.now();
+      let samples = 0;
+      let rounds = 0;
+      let strongRounds = 0;
+      let weakRounds = 0;
+      let lastBusyReason = '';
+      let sigChanges = 0;
+      let prevTickTs = Date.now();
+      let maxGapMs = 0;
 
       while (Date.now() - startTs < timeoutMs) {
-        await sleep(800);
+        await bgSleep(800);
+        const now = Date.now();
+        maxGapMs = Math.max(maxGapMs, now - prevTickTs);
+        prevTickTs = now;
+        rounds += 1;
+
         const nodes = getResponseNodes();
         if (nodes.length > beforeCount) {
           targetNode = nodes[nodes.length - 1];
         }
 
-        const generating = isGenerating();
+        const busy = getGeneratingState(targetNode);
+        if (busy.level === 'strong') {
+          strongRounds += 1;
+          lastBusyReason = busy.reason;
+        } else if (busy.level === 'weak') {
+          weakRounds += 1;
+          lastBusyReason = busy.reason;
+        }
+
         const currentText = targetNode ? domToMarkdown(targetNode) : '';
         const currentImgUrls = extractResponseImageUrls(targetNode, beforeImgSet);
+        // 严格拦住用户提问回显（空白归一化比对，防止换行/空格折叠绕过）
         const isPromptEcho =
           currentImgUrls.length === 0 &&
           currentText.length > 0 &&
-          currentText.trim() === String(job.prompt || '').trim();
+          isSameAsPrompt(currentText, job.prompt || '');
         const currentSig = `${currentText}|||${currentImgUrls.join(',')}`;
-        // 专用生图模式优先等待新图出现；若被安全策略拒绝只返回文本则超过 15 秒后放行
+
+        if (currentSig !== lastSig) {
+          sigChanges += 1;
+          lastSig = currentSig;
+          lastText = currentText;
+          lastImgUrls = currentImgUrls;
+          stableSince = now;
+          samples = 1;
+        } else {
+          samples += 1;
+        }
+
+        const stableMs = now - stableSince;
+        // 专用生图模式优先等待新图出现；若被安全策略拒绝只返回文本则超过 20 秒后放行
         const hasOutput = isImageMode
-          ? (currentImgUrls.length > 0 || (!isPromptEcho && currentText.length > 30 && Date.now() - startTs > 20000))
+          ? (currentImgUrls.length > 0 || (!isPromptEcho && currentText.length > 30 && now - startTs > 20000))
           : (!isPromptEcho && (currentText.length > 0 || currentImgUrls.length > 0));
 
-        if (!generating && hasOutput && currentSig === lastSig) {
-          stableRounds += 1;
-          if (stableRounds >= 4) {
-            const { inlineImages, remoteUrls } = await resolveBlobImages(currentImgUrls);
-            if (isImageMode && inlineImages.length === 0 && remoteUrls.length === 0) {
-              return {
-                ok: false,
-                error: `生图模式未检测到生成图片：${currentText.slice(0, 200)}`,
-                text: currentText,
-                chat_url: location.href,
-                model_used: modelRes.modelUsed || '',
-                warning: modelRes.warning || '',
-              };
-            }
+        const done =
+          hasOutput &&
+          samples >= 2 &&
+          ((!busy.level && stableMs >= 3000) ||
+            (!isImageMode && busy.level === 'weak' && stableMs >= 12000));
+
+        if (done) {
+          const { inlineImages, remoteUrls } = await resolveBlobImages(currentImgUrls);
+          if (isImageMode && inlineImages.length === 0 && remoteUrls.length === 0) {
             return {
-              ok: true,
+              ok: false,
+              error: `生图模式未检测到生成图片：${currentText.slice(0, 200)}`,
               text: currentText,
-              images: inlineImages,
-              image_urls: remoteUrls,
               chat_url: location.href,
               model_used: modelRes.modelUsed || '',
               warning: modelRes.warning || '',
             };
           }
-        } else {
-          stableRounds = 0;
-          lastSig = currentSig;
-          lastText = currentText;
-          lastImgUrls = currentImgUrls;
+          return {
+            ok: true,
+            text: currentText,
+            images: inlineImages,
+            image_urls: remoteUrls,
+            chat_url: location.href,
+            model_used: modelRes.modelUsed || '',
+            warning: modelRes.warning || '',
+          };
         }
       }
 
-      // 超时兜底：若已经有部分生成文本，按超时报错但保留诊断信息
+      // 超时兜底：附带精简结构化诊断信息（不含正文）
+      const diagSummary = {
+        rounds,
+        maxGapMs,
+        strongRounds,
+        weakRounds,
+        lastBusyReason,
+        sigChanges,
+        stableMs: Date.now() - stableSince,
+        visibility: document.visibilityState,
+      };
       return {
         ok: false,
-        error: `等待 Gemini 生成超时（${Math.round(timeoutMs / 1000)}s，已收集 ${lastText.length} 字 / ${lastImgUrls.length} 图）`,
+        error: `等待 Gemini 生成超时（${Math.round(timeoutMs / 1000)}s，已收集 ${lastText.length} 字 / ${lastImgUrls.length} 图，diag=${JSON.stringify(diagSummary)}）`,
         chat_url: location.href,
         model_used: modelRes.modelUsed || '',
       };
