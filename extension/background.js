@@ -270,7 +270,7 @@ async function prepareGeminiTabForSlot(slotId, newChat, mode = 'chat') {
     if (!tab) {
       const win = await chrome.windows.create({
         url: targetUrl,
-        focused: true,
+        focused: false,
         type: 'popup',
         width: layout.width,
         height: layout.height,
@@ -291,16 +291,10 @@ async function prepareGeminiTabForSlot(slotId, newChat, mode = 'chat') {
     }
 
     try {
-      await chrome.windows.update(tab.windowId, {
-        focused: true,
-        left: layout.left,
-        top: layout.top,
-        width: layout.width,
-        height: layout.height,
-      });
+      // 严禁 focused: true 抢占用户主浏览器焦点或弹到最前遮挡操作
       await chrome.tabs.update(tab.id, { active: true, autoDiscardable: false });
     } catch {
-      // 忽略置前异常
+      // 忽略异常
     }
 
     const url = tab.url || '';

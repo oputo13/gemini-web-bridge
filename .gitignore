@@ -4,6 +4,7 @@ outputs/
 bridge.log
 bridge.log.*
 .bridge_token
+.chrome-bridge-profile/
 .env
 .env.*
 
