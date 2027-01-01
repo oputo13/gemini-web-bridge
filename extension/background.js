@@ -509,6 +509,7 @@ async function pollOnce() {
     return { skipped: true, reason: 'poll_in_flight' };
   }
   pollInFlight = true;
+  let shouldContinueLongPoll = false;
   try {
     const health = await sendHeartbeat();
     if (!health) {
@@ -524,23 +525,16 @@ async function pollOnce() {
       const freeSlot = slots.find((s) => !s.busy);
       if (!freeSlot) break;
 
-      const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      // 先同步占槽，避免重入抢占同一槽位；没领到单则立刻释放
-      await setSlot(freeSlot.slotId, {
-        busy: true,
-        busyUntil: Date.now() + 60 * 1000,
-        jobId: 'reserving',
-        runId,
-      });
-
+      // 首轮长轮询 20s 实现 1 秒内秒级领单（服务端 create_job 毫秒级 notify_all 唤醒）；
+      // 已领到第 1 单后，第 2 槽用 wait=4 配合 3s 错峰间隔立刻接走并发第 2 单
+      const waitSec = attempt === 0 ? 20 : 4;
       let data = null;
       try {
         data = await fetchJson(`${bridgeUrl}/ext/poll`, {
           method: 'POST',
-          body: JSON.stringify({ wait: 0 }),
+          body: JSON.stringify({ wait: waitSec }),
         }, bridgeToken);
       } catch (err) {
-        await releaseSlotIfOwner(freeSlot.slotId, runId);
         await setMetaState({
           serverOnline: false,
           lastError: String(err?.message || err),
@@ -550,41 +544,43 @@ async function pollOnce() {
       }
 
       if (!data || !data.job) {
-        await releaseSlotIfOwner(freeSlot.slotId, runId);
+        // 长轮询到期暂无新任务，标记继续接力长轮询
+        shouldContinueLongPoll = true;
         break;
       }
 
       const job = data.job;
-      let targetSlotId = freeSlot.slotId;
-      // 续聊模式（new_chat === false）尽量绑定槽位 0
-      if (job.new_chat === false && freeSlot.slotId !== 0) {
-        const slot0 = await getSlot(0);
-        if (!slot0.busy) {
-          await releaseSlotIfOwner(freeSlot.slotId, runId);
-          await setSlot(0, {
-            busy: true,
-            busyUntil: Date.now() + 60 * 1000,
-            jobId: job.job_id,
-            runId,
-          });
-          targetSlotId = 0;
-        }
+      const latestSlots = await getAllSlots(serverCap);
+      let targetSlot = latestSlots.find((s) => !s.busy);
+      // 续聊模式（new_chat === false）优先绑定槽位 0
+      if (job.new_chat === false) {
+        const slot0 = latestSlots.find((s) => s.slotId === 0 && !s.busy);
+        if (slot0) targetSlot = slot0;
       }
+      if (!targetSlot) break;
 
-      dispatched.push({ slotId: targetSlotId, job_id: job.job_id });
+      const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await setSlot(targetSlot.slotId, {
+        busy: true,
+        busyUntil: Date.now() + 90 * 1000,
+        jobId: job.job_id,
+        runId,
+      });
+
+      dispatched.push({ slotId: targetSlot.slotId, job_id: job.job_id });
       // 异步并发启动槽位执行，不阻塞循环继续为其余空闲槽位领单
-      void executeJobInSlot(targetSlotId, job, runId);
-
-      // 若还有剩余空闲槽位，小睡 3.2s 错开服务端节流间隔后再拉下一单
-      if (attempt + 1 < serverCap && Number(health.queued_count || 0) > dispatched.length) {
-        await sleep(3200);
-      }
+      void executeJobInSlot(targetSlot.slotId, job, runId);
+      shouldContinueLongPoll = true;
     }
 
     await refreshGlobalBadge('online');
     return { dispatched: dispatched.length > 0, jobs: dispatched };
   } finally {
     pollInFlight = false;
+    if (shouldContinueLongPoll) {
+      // 短暂让出事件循环后立即续接长轮询（若 SW 被浏览器休眠，30s alarm 仍兜底唤醒）
+      setTimeout(() => void pollOnce(), 250);
+    }
   }
 }
 

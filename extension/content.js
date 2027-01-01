@@ -745,7 +745,7 @@
         const done =
           hasOutput &&
           samples >= 2 &&
-          ((!busy.level && stableMs >= 3000) ||
+          ((!busy.level && stableMs >= 2000) ||
             (!isImageMode && busy.level === 'weak' && stableMs >= 12000));
 
         if (done) {
