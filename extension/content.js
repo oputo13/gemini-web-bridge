@@ -658,9 +658,9 @@
 
       const isImageMode = job.mode === 'image';
 
-      // 等待新回复节点或新生成图片出现
+      // 等待新回复节点或新生成图片出现：复用任务完整超时预算（避免长文/深度思考超过 60s 才渲染底部操作栏而被提前判超时）
       let targetNode = null;
-      const appearDeadline = Math.min(startTs + timeoutMs, Date.now() + (isImageMode ? 120000 : 60000));
+      const appearDeadline = startTs + Math.max(30000, timeoutMs - 5000);
       while (Date.now() < appearDeadline) {
         const nodes = getResponseNodes();
         if (nodes.length > beforeCount) {
@@ -670,7 +670,7 @@
         if (isImageMode && extractResponseImageUrls(null, beforeImgSet).length > 0) {
           break;
         }
-        await sleep(500);
+        await bgSleep(500);
       }
 
       if (!targetNode && !isImageMode) {
